@@ -20,6 +20,8 @@ class ControlPanel(QWidget):
     clear_all_rois_requested = pyqtSignal()
     export_rois_requested = pyqtSignal()
     import_rois_requested = pyqtSignal()
+    import_horos_requested = pyqtSignal()
+    export_horos_requested = pyqtSignal()
     show_stats_requested = pyqtSignal()
     export_summary_requested = pyqtSignal()
     fixed_size_changed = pyqtSignal(float)  # ROI diameter in mm (0 = draw by dragging)
@@ -108,7 +110,8 @@ class ControlPanel(QWidget):
         self.roi_group = QGroupBox("ROI Controls")
         self.roi_layout = QVBoxLayout()
         
-        self.draw_roi_button = QPushButton("Draw Circular ROI")
+        self.draw_roi_button = QPushButton("Draw ROI")
+        self.draw_roi_button.setToolTip("Drag from the center to draw a circle; hold Shift to draw an ellipse (E)")
         self.draw_roi_button.setCheckable(True)
         self.draw_roi_button.toggled.connect(self.on_roi_drawing_toggled)
 
@@ -135,6 +138,19 @@ class ControlPanel(QWidget):
 
         self.export_summary_button = QPushButton("Export Summary (1 row/series)")
         self.export_summary_button.clicked.connect(self.export_summary_requested.emit)
+
+        # Horos/OsiriX .rois_series files for the current series
+        self.import_horos_button = QPushButton("Import Horos...")
+        self.import_horos_button.setToolTip("Load circle/oval ROIs from a Horos .rois_series file into the current "
+                                            "series (Horos: ROI menu > Save ROIs of this series)")
+        self.import_horos_button.clicked.connect(self.import_horos_requested.emit)
+        self.export_horos_button = QPushButton("Export Horos...")
+        self.export_horos_button.setToolTip("Save the current series' ROIs as a Horos .rois_series file "
+                                            "(Horos: ROI menu > Load ROIs...)")
+        self.export_horos_button.clicked.connect(self.export_horos_requested.emit)
+        self.horos_layout = QHBoxLayout()
+        self.horos_layout.addWidget(self.import_horos_button)
+        self.horos_layout.addWidget(self.export_horos_button)
 
         # Reader initials recorded with each ROI
         self.reader_input = QLineEdit(get_settings().value("reader", ""))
@@ -191,6 +207,7 @@ class ControlPanel(QWidget):
         self.roi_layout.addWidget(self.export_rois_button)
         self.roi_layout.addWidget(self.show_stats_button)
         self.roi_layout.addWidget(self.export_summary_button)
+        self.roi_layout.addLayout(self.horos_layout)
         self.roi_layout.addLayout(self.auto_export_layout)
         self.roi_layout.addWidget(self.auto_export_label)
         self.roi_layout.addLayout(self.reader_layout)

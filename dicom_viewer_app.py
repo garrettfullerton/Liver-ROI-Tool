@@ -181,6 +181,8 @@ class DicomViewerApp(QMainWindow):
         self.control_panel.export_rois_requested.connect(self.roi_manager.export_rois)
         self.control_panel.show_stats_requested.connect(self.stats_panel.show_detailed_statistics)
         self.control_panel.import_rois_requested.connect(self.roi_manager.import_rois)
+        self.control_panel.import_horos_requested.connect(lambda: self.roi_manager.import_horos())
+        self.control_panel.export_horos_requested.connect(lambda: self.roi_manager.export_horos())
         self.control_panel.export_summary_requested.connect(self.roi_manager.export_wide)
         self.control_panel.fixed_size_changed.connect(self.image_viewer.set_fixed_diameter)
 

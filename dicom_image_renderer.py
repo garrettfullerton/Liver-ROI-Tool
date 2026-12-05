@@ -2,7 +2,7 @@ import numpy as np
 from PyQt5.QtCore import QObject, Qt, QRectF, QPointF
 from PyQt5.QtGui import QImage, QPixmap, QPen, QBrush, QColor
 
-from schemes import get_short_label
+from schemes import get_short_label, segment_rgb
 
 class DicomImageRenderer(QObject):
     """Handles rendering of DICOM images with window/level and overlays"""
@@ -156,55 +156,40 @@ class DicomImageRenderer(QObject):
                 segment_label_disp = get_short_label(self.roi_manager.segmentation_scheme, roi.segment_label)
 
                 # Scale ROI coordinates to current display
-                scaled_x = pixmap_rect.x() + (roi.center_x * pixmap_rect.width())
-                scaled_y = pixmap_rect.y() + (roi.center_y * pixmap_rect.height())
-                scaled_radius = roi.radius_px * pixmap_rect.width() / self.dicom_size[1]
+                center, radius_x, radius_y = self.roi_display_geometry(roi, label_size)
                 
                 # Set color based on segment
                 color = self.get_segment_color(roi.segment)
                 
-                # Draw circle
+                # Draw circle/ellipse
                 painter.setPen(QPen(color, 2, Qt.SolidLine))
                 painter.setBrush(QBrush(color, Qt.NoBrush))
-                painter.drawEllipse(QPointF(scaled_x, scaled_y), scaled_radius, scaled_radius)
+                painter.drawEllipse(center, radius_x, radius_y)
                 
                 # Draw segment label
                 painter.setPen(QPen(Qt.white, 1))
-                painter.drawText(QRectF(scaled_x - 10, scaled_y - 10, 20, 20), 
+                painter.drawText(QRectF(center.x() - 10, center.y() - 10, 20, 20),
                                 Qt.AlignCenter, segment_label_disp)
         
-        # Draw preview of the ROI being created (center/radius in display pixels)
+        # Draw preview of the ROI being created (center/radii in display pixels)
         if drawing_roi:
             painter.setPen(QPen(Qt.yellow, 2, Qt.DashLine))
             painter.setBrush(QBrush(Qt.yellow, Qt.NoBrush))
-            painter.drawEllipse(drawing_roi['center'], drawing_roi['radius'], drawing_roi['radius'])
+            painter.drawEllipse(drawing_roi['center'], drawing_roi['radius_x'], drawing_roi['radius_y'])
         
         return True
     
     def get_segment_color(self, segment):
-        """Get color based on liver segment"""
-        colors = {
-            1: QColor(255, 0, 0, 128),    # Red
-            2: QColor(0, 255, 0, 128),    # Green
-            3: QColor(0, 0, 255, 128),    # Blue
-            4: QColor(255, 255, 0, 128),  # Yellow
-            5: QColor(255, 0, 255, 128),  # Magenta
-            6: QColor(0, 255, 255, 128),  # Cyan
-            7: QColor(255, 128, 0, 128),  # Orange
-            8: QColor(128, 0, 255, 128),  # Purple
-            9: QColor(0, 128, 128, 128),  # Teal
-        }
-        if segment in colors:
-            return colors[segment]
-        # Custom layouts with more than 9 ROIs: spread hues around the color wheel
-        return QColor.fromHsv((segment * 67) % 360, 200, 255, 128)
+        """Color of a segment's ROI outline"""
+        return QColor(*segment_rgb(segment), 128)
     
     def roi_display_geometry(self, roi, label_size):
-        """(center, radius) of an ROI in display pixels"""
+        """(center, radius_x, radius_y) of an ROI in display pixels"""
         pixmap_rect = self.get_pixmap_rect(label_size)
         center = QPointF(pixmap_rect.x() + roi.center_x * pixmap_rect.width(),
                          pixmap_rect.y() + roi.center_y * pixmap_rect.height())
-        return center, roi.radius_px * pixmap_rect.width() / self.dicom_size[1]
+        return (center, roi.radius_x_px * pixmap_rect.width() / self.dicom_size[1],
+                roi.radius_y_px * pixmap_rect.height() / self.dicom_size[0])
     
     def display_to_image_scale(self, label_size):
         """Image pixels per display pixel"""

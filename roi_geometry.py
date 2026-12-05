@@ -69,6 +69,17 @@ def distance_to_slice(ds, pos):
     return float(abs((np.array(pos) - ipp).dot(normal)))
 
 
+def rows_and_columns_swapped(source, target):
+    """True if the target image's row direction is closer to the source's column direction than to its row
+    direction (e.g. a series stored transposed); False if orientation tags are missing"""
+    try:
+        _, source_row, source_col = _plane_geometry(source)
+        _, target_row, _ = _plane_geometry(target)
+    except AttributeError:
+        return False
+    return abs(target_row.dot(source_col)) > abs(target_row.dot(source_row))
+
+
 def get_slice_thickness(ds):
     """SliceThickness in mm (0 if missing)"""
     try:
@@ -101,28 +112,51 @@ def closest_overlapping_slice(reference, slices):
     return best if distance <= tolerance else None
 
 
-def compute_roi_stats(ds, pixel_values, norm_x, norm_y, radius_px):
-    """Compute position, size and statistics of a circular ROI.
+def in_plane_origin(ds):
+    """ImagePositionPatient projected on the row and column directions (mm), as Horos stores with each ROI.
 
-    norm_x/norm_y are the normalized (0-1) center; radius_px is the radius in image pixels.
+    Returns None if position/orientation tags are missing.
+    """
+    if not hasattr(ds, 'ImagePositionPatient') or not hasattr(ds, 'ImageOrientationPatient'):
+        return None
+    ipp, row_dir, col_dir = _plane_geometry(ds)
+    return float(ipp.dot(row_dir)), float(ipp.dot(col_dir))
+
+
+def ellipse_mask(shape, center_x_px, center_y_px, radius_x_px, radius_y_px):
+    """Boolean mask of pixels inside an axis-aligned ellipse (a circle when the radii are equal)"""
+    height, width = shape
+    y_indices, x_indices = np.ogrid[:height, :width]
+    dx, dy = x_indices - center_x_px, y_indices - center_y_px
+    if radius_x_px == radius_y_px:
+        # Circle: same expression as earlier versions, so boundary pixels are included identically
+        return dx**2 + dy**2 <= radius_x_px**2
+    return (dx * radius_y_px) ** 2 + (dy * radius_x_px) ** 2 <= (radius_x_px * radius_y_px) ** 2
+
+
+def compute_roi_stats(ds, pixel_values, norm_x, norm_y, radius_x_px, radius_y_px=None):
+    """Compute position, size and statistics of a circular or elliptical ROI.
+
+    norm_x/norm_y are the normalized (0-1) center; radius_x_px/radius_y_px are the semi-axes along the image
+    columns and rows in image pixels (radius_y_px defaults to radius_x_px, i.e. a circle).
     Returns a dict of ROI fields, or None if the ROI contains no pixels.
     """
+    if radius_y_px is None:
+        radius_y_px = radius_x_px
     height, width = pixel_values.shape
     center_x_px = int(norm_x * width)
     center_y_px = int(norm_y * height)
 
-    # Create a mask for the circular ROI
-    y_indices, x_indices = np.ogrid[:height, :width]
-    mask = (x_indices - center_x_px)**2 + (y_indices - center_y_px)**2 <= radius_px**2
+    mask = ellipse_mask(pixel_values.shape, center_x_px, center_y_px, radius_x_px, radius_y_px)
     roi_values = pixel_values[mask]
     if roi_values.size == 0:
         return None
 
-    spacing_x, _ = get_pixel_spacing(ds)
+    spacing_x, spacing_y = get_pixel_spacing(ds)
     (pos_LR, pos_AP, pos_SI), orientation = normalized_to_patient(ds, norm_x, norm_y)
 
-    # Inner half-radius vs outer ring: a large difference suggests an edge, vessel or artifact in the ROI
-    inner = (x_indices - center_x_px)**2 + (y_indices - center_y_px)**2 <= (radius_px / 2)**2
+    # Inner half (half of each semi-axis) vs outer ring: a large difference suggests an edge, vessel or artifact
+    inner = ellipse_mask(pixel_values.shape, center_x_px, center_y_px, radius_x_px / 2, radius_y_px / 2)
     inner_values, outer_values = pixel_values[mask & inner], pixel_values[mask & ~inner]
     median = float(np.median(roi_values))
     if inner_values.size >= 5 and outer_values.size >= 5 and median != 0:
@@ -135,7 +169,7 @@ def compute_roi_stats(ds, pixel_values, norm_x, norm_y, radius_px):
         'center_AP_mm': pos_AP,
         'center_SI_mm': pos_SI,
         'orientation': orientation,
-        'area_mm2': np.pi * (radius_px * spacing_x) ** 2,  # Assuming square pixels
+        'area_mm2': np.pi * (radius_x_px * spacing_x) * (radius_y_px * spacing_y),
         'mean_val': float(np.mean(roi_values)),
         'median_val': median,
         'min_val': float(np.min(roi_values)),
