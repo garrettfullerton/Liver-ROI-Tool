@@ -7,10 +7,13 @@ from datetime import datetime
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
-from schemes import SCHEMES, DEFAULT_SCHEME, CUSTOM_PREFIX, register_custom_scheme, save_custom_schemes, default_custom_label
+from schemes import (SCHEMES, DEFAULT_SCHEME, CUSTOM_PREFIX, register_custom_scheme, save_custom_schemes,
+                     default_custom_label, button_text, match_label, segment_rgb)
 from app_config import CONFIG, VERSION_STRING, get_settings
 from roi_geometry import (compute_roi_stats, patient_to_normalized, get_pixel_spacing,
-                          get_orientation, distance_to_slice)
+                          get_orientation, distance_to_slice, rows_and_columns_swapped, in_plane_origin)
+from horos_roi import (HorosROI, HorosFileError, ROI_TYPE_OVAL, HOROS_EXTENSION, read_rois_series,
+                       write_rois_series, horos_image_order, tool_comment)
 
 
 @dataclass(eq=False)
@@ -21,7 +24,8 @@ class ROI:
     slice_idx: int
     center_x: float  # normalized (0-1) column position
     center_y: float  # normalized (0-1) row position
-    radius_px: float  # radius in image pixels
+    radius_x_px: float  # semi-axis along the image columns, in image pixels
+    radius_y_px: float  # semi-axis along the image rows (equal to radius_x_px for a circle)
     center_LR_mm: float
     center_AP_mm: float
     center_SI_mm: float
@@ -57,10 +61,32 @@ class ROI:
         return "; ".join(flags)
 
     @property
+    def is_circle(self):
+        return self.radius_x_px == self.radius_y_px
+
+    @property
+    def shape(self):
+        return "circle" if self.is_circle else "ellipse"
+
+    @property
+    def radius_px(self):
+        """Radius in image pixels (for an ellipse, the radius of the circle with the same pixel area)"""
+        return float(np.sqrt(self.radius_x_px * self.radius_y_px))
+
+    @property
     def radius_norm(self):
         """Radius as a fraction of the smaller image dimension (format used in exported CSVs)"""
         return self.radius_px / min(self.meta['Rows'], self.meta['Columns'])
-        
+
+    @property
+    def geometry(self):
+        """(center_x, center_y, radius_x_px, radius_y_px)"""
+        return self.center_x, self.center_y, self.radius_x_px, self.radius_y_px
+
+    @geometry.setter
+    def geometry(self, values):
+        self.center_x, self.center_y, self.radius_x_px, self.radius_y_px = values
+
 
 # Exported CSV columns: (header, value getter). Original column names are kept so existing
 # analysis scripts and older CSVs remain compatible; new columns are appended.
@@ -119,6 +145,10 @@ EXPORT_COLUMNS = [
     ("App Version", lambda r: VERSION_STRING),
     # Full ordered label list, so imports can recreate custom layouts exactly
     ("Scheme Labels", lambda r: " | ".join(SCHEMES[r.scheme]["labels"]) if r.scheme in SCHEMES else ""),
+    # Ellipses: 'Radius' / 'Radius (px)' above hold the equal-area circle radius; these hold the semi-axes
+    ("Shape", lambda r: r.shape),
+    ("Radius X (px)", lambda r: r.radius_x_px),
+    ("Radius Y (px)", lambda r: r.radius_y_px),
 ]
 
 
@@ -187,14 +217,19 @@ class ROIManager(QObject):
             return True
         return False
     
-    def create_roi(self, series_path, slice_idx, segment, norm_x, norm_y, radius_px):
-        """Build an ROI (with statistics) on a slice of any loaded series; returns None if invalid"""
+    def create_roi(self, series_path, slice_idx, segment, norm_x, norm_y, radius_x_px, radius_y_px=None):
+        """Build an ROI (with statistics) on a slice of any loaded series; returns None if invalid.
+
+        radius_x_px/radius_y_px are the semi-axes along columns/rows in image pixels (circle if radius_y_px is None).
+        """
+        if radius_y_px is None:
+            radius_y_px = radius_x_px
         slice_data = self.dicom_model.get_slice(slice_idx, series_path)
         if slice_data is None or not 1 <= segment <= len(self.segment_labels):
             return None
 
         pixel_values = self.dicom_model.get_slice_pixel_data(slice_idx, series_path)
-        stats = compute_roi_stats(slice_data, pixel_values, norm_x, norm_y, radius_px)
+        stats = compute_roi_stats(slice_data, pixel_values, norm_x, norm_y, radius_x_px, radius_y_px)
         if stats is None:
             return None
 
@@ -204,7 +239,8 @@ class ROIManager(QObject):
                    slice_idx=slice_idx,
                    center_x=norm_x,
                    center_y=norm_y,
-                   radius_px=radius_px,
+                   radius_x_px=float(radius_x_px),
+                   radius_y_px=float(radius_y_px),
                    series_path=series_path,
                    meta={**self.dicom_model.get_series_meta(series_path),
                          **self.dicom_model.get_slice_meta(slice_idx, series_path)},
@@ -516,15 +552,17 @@ class ROIManager(QObject):
                     skip("slice not in series")
                     continue
 
-                if row.get("radius (px)"):
-                    radius_px = float(row["radius (px)"])
+                if row.get("radius x (px)") and row.get("radius y (px)"):
+                    radius_x_px, radius_y_px = float(row["radius x (px)"]), float(row["radius y (px)"])
+                elif row.get("radius (px)"):
+                    radius_x_px = radius_y_px = float(row["radius (px)"])
                 else:
                     # Older files store radius as a fraction of the smaller image dimension
-                    radius_px = float(row["radius"]) * min(slice_data.Rows, slice_data.Columns)
+                    radius_x_px = radius_y_px = float(row["radius"]) * min(slice_data.Rows, slice_data.Columns)
                 segment = self.segment_labels.index(row["segment label"]) + 1
 
-                roi = self.create_roi(series_path, slice_idx, segment,
-                                      float(row["center x"]), float(row["center y"]), radius_px)
+                roi = self.create_roi(series_path, slice_idx, segment, float(row["center x"]),
+                                      float(row["center y"]), radius_x_px, radius_y_px)
                 if roi is None:
                     skip("outside image")
                     continue
@@ -634,13 +672,12 @@ class ROIManager(QObject):
 
             target_slice_data = target_series[best_target_idx]
 
-            # Convert ROI center (mm) to target image coordinates; keep physical radius
+            # Convert ROI center (mm) to target image coordinates; keep the physical size of each semi-axis
             target_center_x, target_center_y = patient_to_normalized(target_slice_data, *center)
-            spacing_x, _ = get_pixel_spacing(target_slice_data)
-            target_radius_px = np.sqrt(roi.area_mm2 / np.pi) / spacing_x
+            target_radius_x, target_radius_y = self._target_radii(roi, source_series_path, target_slice_data)
 
             new_roi = self.create_roi(target_series_path, best_target_idx, roi.segment,
-                                      target_center_x, target_center_y, target_radius_px)
+                                      target_center_x, target_center_y, target_radius_x, target_radius_y)
             if new_roi is None:
                 skip("outside target image")
                 continue
@@ -658,6 +695,287 @@ class ROIManager(QObject):
         result['copied'] = len(new_rois)
         return result
 
+    def _target_radii(self, roi, source_series_path, target_slice_data):
+        """Semi-axes (image pixels) on a target slice with the same physical size as roi's"""
+        source_slice_data = self.dicom_model.get_slice(roi.slice_idx, source_series_path)
+        source_spacing_x, source_spacing_y = get_pixel_spacing(source_slice_data)
+        radius_x_mm, radius_y_mm = roi.radius_x_px * source_spacing_x, roi.radius_y_px * source_spacing_y
+        if rows_and_columns_swapped(source_slice_data, target_slice_data):
+            # Ellipse axes follow the patient directions, not the image axes
+            radius_x_mm, radius_y_mm = radius_y_mm, radius_x_mm
+        target_spacing_x, target_spacing_y = get_pixel_spacing(target_slice_data)
+        return radius_x_mm / target_spacing_x, radius_y_mm / target_spacing_y
+
     def get_series_with_rois(self):
         """Paths of all series that currently have ROIs, ordered by series number"""
         return sorted({roi.series_path for roi in self.rois}, key=self.dicom_model.series_sort_key)
+
+    # ---------------------------------------------------------------------------------------------------
+    # Horos / OsiriX ROI files (.rois_series): one file per series, circles and ellipses (Horos "ovals")
+    # ---------------------------------------------------------------------------------------------------
+
+    def _ask_horos_path(self, save, default_name=""):
+        """File dialog for a .rois_series file, starting in the last Horos folder"""
+        settings = get_settings()
+        directory = settings.value("last_horos_dir", "") or settings.value("last_export_dir", "")
+        file_filter = f"Horos ROIs (*{HOROS_EXTENSION})"
+        if save:
+            filename, _ = QFileDialog.getSaveFileName(None, "Export Horos ROIs",
+                                                      os.path.join(directory, default_name), file_filter)
+        else:
+            filename, _ = QFileDialog.getOpenFileName(None, "Import Horos ROIs", directory,
+                                                      f"{file_filter};;All Files (*)")
+        if filename:
+            settings.setValue("last_horos_dir", os.path.dirname(filename))
+        return filename
+
+    def default_horos_name(self, series_path):
+        """'<PatientID>_<SeriesNumber>_<SeriesDescription>.rois_series'"""
+        meta = self.dicom_model.get_series_meta(series_path)
+        parts = [meta.get('PatientID'), meta.get('SeriesNumber'), meta.get('SeriesDescription')]
+        return "_".join(safe_filename(part) for part in parts if part not in (None, "")) + HOROS_EXTENSION
+
+    def horos_rois(self, series_path):
+        """(image count, [HorosROI]) for the ROIs of a series, in Horos's image order"""
+        slices = self.dicom_model.read_series(series_path) or []
+        position = {slice_idx: i for i, slice_idx in enumerate(horos_image_order(slices))}
+        result = []
+        for roi in self.rois:
+            if roi.series_path != series_path or not 0 <= roi.slice_idx < len(slices):
+                continue
+            ds = slices[roi.slice_idx]
+            spacing_x, spacing_y = get_pixel_spacing(ds)
+            result.append(HorosROI(
+                image_index=position[roi.slice_idx], roi_type=ROI_TYPE_OVAL,
+                name=button_text(roi.scheme, roi.segment) if roi.scheme in SCHEMES else roi.segment_label,
+                comments=tool_comment(roi.scheme, roi.segment),
+                center_x=roi.center_x * ds.Columns, center_y=roi.center_y * ds.Rows,
+                radius_x=roi.radius_x_px, radius_y=roi.radius_y_px,
+                pixel_spacing_x=spacing_x, pixel_spacing_y=spacing_y,
+                image_origin=in_plane_origin(ds) or (0.0, 0.0),
+                color=tuple(value * 257 for value in segment_rgb(roi.segment))))
+        return len(slices), result
+
+    def export_horos(self, series_path=None, filename=None):
+        """Write the ROIs of a series (default: the current one) to a Horos .rois_series file"""
+        series_path = series_path or self.dicom_model.current_series_path
+        if series_path is None or not any(roi.series_path == series_path for roi in self.rois):
+            self.message.emit("No ROIs in the current series to export", True)
+            return False
+        if filename is None:
+            filename = self._ask_horos_path(True, self.default_horos_name(series_path))
+        if not filename:
+            return False
+        if not filename.lower().endswith(HOROS_EXTENSION):
+            filename += HOROS_EXTENSION
+
+        try:
+            image_count, rois = self.horos_rois(series_path)
+            write_rois_series(filename, image_count, rois)
+        except (OSError, ValueError) as e:
+            self.message.emit(f"Error exporting Horos ROIs: {e}", True)
+            return False
+        self.message.emit(f"Exported {len(rois)} ROIs of {self.dicom_model.get_series_label(series_path)} to "
+                          f"{os.path.basename(filename)} (in Horos: ROI menu > Load ROIs...)", False)
+        return True
+
+    @staticmethod
+    def horos_geometry(horos_roi, ds):
+        """(center_x, center_y, radius_x_px, radius_y_px) on slice ds for a Horos oval.
+
+        Like Horos, the ROI is moved/rescaled when the slice's in-plane origin or pixel spacing differs from
+        those stored with the ROI (e.g. a file saved from a series with a different field of view).
+        """
+        center_x, center_y = horos_roi.center_x, horos_roi.center_y
+        radius_x, radius_y = horos_roi.radius_x, horos_roi.radius_y
+        spacing_x, spacing_y = get_pixel_spacing(ds)
+        origin = in_plane_origin(ds)
+        if horos_roi.pixel_spacing_x > 0 and horos_roi.pixel_spacing_y > 0 and origin is not None:
+            center_x = (center_x * horos_roi.pixel_spacing_x + horos_roi.image_origin[0] - origin[0]) / spacing_x
+            center_y = (center_y * horos_roi.pixel_spacing_y + horos_roi.image_origin[1] - origin[1]) / spacing_y
+            radius_x *= horos_roi.pixel_spacing_x / spacing_x
+            radius_y *= horos_roi.pixel_spacing_y / spacing_y
+        if abs(radius_x - radius_y) < 1e-4:
+            # Float32 rounding in the file; keep circles as circles
+            radius_y = radius_x
+        return center_x / ds.Columns, center_y / ds.Rows, radius_x, radius_y
+
+    def _unique_custom_name(self, name, labels):
+        """A custom layout name that doesn't replace a different existing layout"""
+        candidate, n = name, 1
+        while CUSTOM_PREFIX + candidate in SCHEMES and SCHEMES[CUSTOM_PREFIX + candidate]["labels"] != labels:
+            n += 1
+            candidate = f"{name} ({n})"
+        return candidate
+
+    def _horos_segments(self, horos_rois, layout_name):
+        """Choose the scheme for imported Horos ROIs and each ROI's segment (None = no match).
+
+        ROIs exported by this tool carry their scheme and segment in the comments. Otherwise ROI names are
+        matched to segment labels (e.g. '4a', 'Segment 4a', 'RA', 'Right Anterior'); if some don't match, the
+        user can create a custom layout from the names. Returns (None, None) if cancelled.
+        """
+        tags = [roi.tool_tag for roi in horos_rois]
+        tagged_schemes = {tag[0] for tag in tags if tag}
+        if all(tags) and len(tagged_schemes) == 1 and next(iter(tagged_schemes)) in SCHEMES:
+            scheme = next(iter(tagged_schemes))
+            n_labels = len(SCHEMES[scheme]["labels"])
+            return scheme, [segment if 1 <= segment <= n_labels else None for _, segment in tags]
+
+        # Best-matching scheme by name (the current scheme wins ties)
+        candidates = [self.segmentation_scheme] + [s for s in SCHEMES if s != self.segmentation_scheme]
+        matches = {scheme: [match_label(scheme, roi.name) for roi in horos_rois] for scheme in candidates}
+        scheme = max(candidates, key=lambda s: sum(segment is not None for segment in matches[s]))
+        segments = matches[scheme]
+        unmatched = sorted({roi.name or "(no name)" for roi, segment in zip(horos_rois, segments) if segment is None})
+        if not unmatched:
+            return scheme, segments
+
+        n_matched = sum(segment is not None for segment in segments)
+        box = QMessageBox(QMessageBox.Question, "Import Horos ROIs",
+                          f"{len(horos_rois) - n_matched} of {len(horos_rois)} ROIs have names that don't match a "
+                          f"segment of the {SCHEMES[scheme]['display_name']} scheme: {', '.join(unmatched)}.\n\n"
+                          "Create Custom Layout: one numbered ROI per Horos ROI, named after it.")
+        custom_button = box.addButton("Create Custom Layout", QMessageBox.AcceptRole)
+        matched_button = None
+        if n_matched:
+            matched_button = box.addButton(f"Import {n_matched} Matching ROIs", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec_()
+        if box.clickedButton() is matched_button and matched_button is not None:
+            return scheme, segments
+        if box.clickedButton() is not custom_button:
+            return None, None
+
+        # One label per ROI, numbered in slice order; unnamed or repeated names get the ROI number
+        ordered = sorted(range(len(horos_rois)), key=lambda i: horos_rois[i].image_index)
+        labels, segments = [], [None] * len(horos_rois)
+        for number, i in enumerate(ordered, start=1):
+            name = (horos_rois[i].name or "").strip()
+            if not name or name.lower() == "unnamed" or name in labels:
+                name = f"{name} {number}".strip() if name and name.lower() != "unnamed" else default_custom_label(number)
+            labels.append(name)
+            segments[i] = number
+        scheme = register_custom_scheme(self._unique_custom_name(layout_name, labels), labels)
+        save_custom_schemes()
+        self.schemes_updated.emit()
+        return scheme, segments
+
+    def _ask_horos_import_mode(self, scheme, series_path):
+        """'replace' (this series' ROIs) or 'merge'; None if cancelled"""
+        if scheme != self.segmentation_scheme:
+            if self.rois and QMessageBox.question(
+                    None, "Import Horos ROIs",
+                    f"The ROIs match the {SCHEMES[scheme]['display_name']} scheme. Importing will switch to it "
+                    f"and clear the {len(self.rois)} current ROIs in all series. Continue?") != QMessageBox.Yes:
+                return None
+            return "replace"
+
+        existing = [roi for roi in self.rois if roi.series_path == series_path]
+        if not existing:
+            return "merge"
+        box = QMessageBox(QMessageBox.Question, "Import Horos ROIs",
+                          f"{self.dicom_model.get_series_label(series_path)} already has {len(existing)} ROIs.\n\n"
+                          "Replace: delete them and load the file.\n"
+                          "Merge: keep them; imported ROIs replace the same segments.")
+        replace_button = box.addButton("Replace", QMessageBox.DestructiveRole)
+        merge_button = box.addButton("Merge", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec_()
+        if box.clickedButton() == replace_button:
+            return "replace"
+        if box.clickedButton() == merge_button:
+            return "merge"
+        return None
+
+    def import_horos(self, filename=None, series_path=None):
+        """Import circles/ellipses (Horos ovals) from a .rois_series file into a series (default: current).
+
+        Horos files store ROIs by image position, not by slice UID, so the file must come from the same series;
+        images are matched in Horos's default order (InstanceNumber). Statistics are recomputed.
+        """
+        series_path = series_path or self.dicom_model.current_series_path
+        if series_path is None:
+            self.message.emit("Open the series the Horos ROIs were drawn on, then import", True)
+            return False
+        if self.refuse_if_locked(series_path):
+            return False
+        if filename is None:
+            filename = self._ask_horos_path(False)
+        if not filename:
+            return False
+
+        try:
+            image_counts, horos_rois = read_rois_series(filename)
+        except (OSError, HorosFileError) as e:
+            self.message.emit(f"Cannot import {os.path.basename(filename)}: {e}", True)
+            return False
+        slices = self.dicom_model.read_series(series_path)
+        if not slices:
+            self.message.emit("Could not read the series to import into", True)
+            return False
+
+        label = self.dicom_model.get_series_label(series_path)
+        n_images = image_counts[0] if image_counts else 0
+        if n_images != len(slices) and QMessageBox.question(
+                None, "Import Horos ROIs",
+                f"The file is for a series with {n_images} images, but {label} has {len(slices)} slices. "
+                "Horos stores ROIs by image position, so they may land on the wrong slices.\n\n"
+                "Import anyway?") != QMessageBox.Yes:
+            return False
+
+        skipped = {}
+        skip = lambda reason: skipped.__setitem__(reason, skipped.get(reason, 0) + 1)
+        ovals = []
+        for horos_roi in horos_rois:
+            if horos_roi.movie_index > 0:
+                skip("other 4D frames")
+            elif horos_roi.roi_type != ROI_TYPE_OVAL:
+                skip(f"{horos_roi.type_name} — only ovals/circles are supported")
+            elif horos_roi.image_index >= len(slices):
+                skip("image not in series")
+            else:
+                ovals.append(horos_roi)
+        if not ovals:
+            details = "; ".join(f"{n} ({reason})" for reason, n in skipped.items())
+            self.message.emit(f"No oval/circle ROIs to import from {os.path.basename(filename)}"
+                              + (f"; skipped {details}" if details else ""), True)
+            return False
+
+        layout_name = os.path.splitext(os.path.basename(filename))[0]
+        scheme, segments = self._horos_segments(ovals, layout_name)
+        if scheme is None:
+            return False
+        mode = self._ask_horos_import_mode(scheme, series_path)
+        if mode is None:
+            return False
+
+        if scheme != self.segmentation_scheme:
+            self.set_segmentation_scheme(scheme)  # also clears all ROIs
+        elif mode == "replace":
+            self.rois = [roi for roi in self.rois if roi.series_path != series_path]
+
+        order = horos_image_order(slices)
+        new_rois = {}
+        for horos_roi, segment in zip(ovals, segments):
+            if segment is None:
+                skip("name not in scheme")
+                continue
+            slice_idx = order[horos_roi.image_index]
+            roi = self.create_roi(series_path, slice_idx, segment, *self.horos_geometry(horos_roi, slices[slice_idx]))
+            if roi is None:
+                skip("outside image")
+                continue
+            if segment in new_rois:
+                skip("same segment twice; last kept")
+            new_rois[segment] = roi
+
+        for roi in new_rois.values():
+            self.add_roi(roi)
+        self._changed({series_path})
+
+        summary = f"Imported {len(new_rois)} ROIs from {os.path.basename(filename)} into {label}"
+        if skipped:
+            summary += "; skipped " + ", ".join(f"{n} ({reason})" for reason, n in skipped.items())
+        self.message.emit(summary, not new_rois)
+        return bool(new_rois)

@@ -38,10 +38,15 @@ def build_help_html():
         ("Middle-button drag", "Pan the image"),
         ("Right-button drag", "Window/level: left/right changes window width, up/down changes level"),
         ("Left-drag (drawing mode)", "Draw a circular ROI: press at the center, drag out to the radius"),
+        ("Shift + left-drag (drawing mode)", "Draw an elliptical ROI: press at the center, drag to a corner of "
+                                             "its bounding box"),
         ("Left-click (drawing mode + Fixed size)", "Place an ROI of the fixed diameter where you click "
                                                    "(a dashed preview follows the cursor)"),
         ("Left-drag inside an ROI", "Move it (statistics are recomputed on release)"),
-        ("Left-drag on an ROI's edge", "Resize it (the cursor changes when hovering over an ROI or its edge)"),
+        ("Left-drag on an ROI's edge", "Resize it, keeping its shape (the cursor changes when hovering over an "
+                                       "ROI or its edge)"),
+        ("Shift + left-drag on an ROI's side", "Change only its width (left/right side) or height (top/bottom); "
+                                               "turns a circle into an ellipse"),
         ("Click a series in the tree", "Load that series (at the overlapping slice if in the same exam and "
                                        "orientation, otherwise at its first ROI)"),
         ("Double-click a row in the ROI table", "Jump to the slice containing that segment's ROI"),
@@ -49,7 +54,7 @@ def build_help_html():
 
     return f"""
 <h2>Liver ROI Tool</h2>
-<p>Draw circular ROIs on liver MRI, label them by segment, copy them across series, and export statistics.</p>
+<p>Draw circular or elliptical ROIs on liver MRI, label them by segment, copy them across series, and export statistics.</p>
 
 <h3>Basic workflow</h3>
 <ol>
@@ -74,12 +79,18 @@ in the same series replaces the old one.</li>
 
 <h3>ROI controls</h3>
 <ul>
-<li><b>Draw Circular ROI</b> (E): drawing mode on/off. Moving/resizing ROIs works in either mode.</li>
+<li><b>Draw ROI</b> (E): drawing mode on/off; drag for a circle, Shift-drag for an ellipse. Moving/resizing ROIs
+works in either mode.</li>
 <li><b>Fixed size</b>: tick it and set a diameter (area shown in cm²); then click to place ROIs of that size.</li>
 <li><b>Clear Last ROI</b> (Ctrl+Z) / <b>Clear All ROIs</b> (asks first; clears every series).</li>
 <li><b>Import ROIs</b>: loads a CSV from any version of this tool into every matching series (matched by
 Series UID). Asks whether to replace or merge with existing ROIs, and switches to the file's scheme.</li>
 <li><b>Export ROIs</b>: one row per ROI with statistics (mean, median, std, min, max, area) and series/acquisition info.</li>
+<li><b>Import Horos... / Export Horos...</b>: read or write the current series' ROIs as a Horos/OsiriX
+<i>.rois_series</i> file (Horos: ROI menu &gt; Save ROIs of this series / Load ROIs...). Only circles and ellipses
+(Horos "ovals") are imported; other Horos ROI types are skipped and reported. Horos stores ROIs by image position,
+so import into the same series the file was saved from. ROI names are matched to segment labels (e.g. <i>4a</i>,
+<i>Segment 4a</i>, <i>RA</i>); otherwise you can create a custom layout from the names. Statistics are recomputed.</li>
 <li><b>Export Summary (1 row/series)</b>: one row per series with Mean/Median/Std/Area/Slice columns per segment.</li>
 <li><b>Show ROI Statistics</b>: table of all ROIs (same columns as the export).</li>
 <li>Changing the <b>scheme</b> deletes all ROIs (asks first).</li>

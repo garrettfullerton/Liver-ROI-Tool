@@ -95,3 +95,31 @@ def get_short_label(scheme, label):
     if scheme_def is None or label not in scheme_def["labels"]:
         return label
     return scheme_def["short_labels"][scheme_def["labels"].index(label)]
+
+
+# ROI colors by segment number (RGB); custom layouts with more than 9 ROIs get hues spread around the wheel
+SEGMENT_COLORS = {
+    1: (255, 0, 0), 2: (0, 255, 0), 3: (0, 0, 255), 4: (255, 255, 0), 5: (255, 0, 255),
+    6: (0, 255, 255), 7: (255, 128, 0), 8: (128, 0, 255), 9: (0, 128, 128),
+}
+
+
+def segment_rgb(segment):
+    """(r, g, b) 0-255 for a segment number"""
+    if segment in SEGMENT_COLORS:
+        return SEGMENT_COLORS[segment]
+    import colorsys
+    r, g, b = colorsys.hsv_to_rgb(((segment * 67) % 360) / 360, 200 / 255, 1.0)
+    return int(round(r * 255)), int(round(g * 255)), int(round(b * 255))
+
+
+def match_label(scheme, name):
+    """Segment number (1-based) whose label, abbreviation or button text matches name (case-insensitive)"""
+    scheme_def = SCHEMES.get(scheme)
+    wanted = (name or "").strip().lower()
+    if scheme_def is None or not wanted:
+        return None
+    for segment, (label, short) in enumerate(zip(scheme_def["labels"], scheme_def["short_labels"]), start=1):
+        if wanted in (label.lower(), short.lower(), button_text(scheme, segment).lower()):
+            return segment
+    return None

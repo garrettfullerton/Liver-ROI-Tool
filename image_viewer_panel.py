@@ -3,6 +3,8 @@ from PyQt5.QtCore import Qt, QSize, QPointF, QLineF
 from PyQt5.QtGui import QPainter, QKeySequence
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QSlider
+import math
+
 import numpy as np
 
 from roi_geometry import get_pixel_spacing, normalized_to_patient
@@ -10,6 +12,11 @@ from roi_geometry import get_pixel_spacing, normalized_to_patient
 
 EDGE_TOLERANCE_PX = 6  # display pixels from an ROI's edge that count as "resize"
 ZOOM_STEP = 1.25  # zoom factor per wheel notch (Ctrl+wheel)
+
+
+def ellipse_scale(offset, radius_x, radius_y):
+    """How far a point (offset from the center) is out along the ellipse: <1 inside, 1 on the edge"""
+    return math.hypot(offset.x() / max(radius_x, 1e-9), offset.y() / max(radius_y, 1e-9))
 
 
 class ImageViewerPanel(QWidget):
@@ -32,6 +39,8 @@ class ImageViewerPanel(QWidget):
         self.drag_roi = None
         self.drag_start = None
         self.drag_original = None
+        self.resize_axis = None  # None = scale both axes; 'x' / 'y' = Shift-resize one semi-axis
+        self.draw_ellipse = False  # Shift held while drawing: drag sets the two semi-axes separately
         self.fixed_diameter_mm = 0  # 0 = draw ROIs by dragging
 
     def setup_ui(self):
@@ -204,11 +213,14 @@ class ImageViewerPanel(QWidget):
         # Edges first, so small ROIs can still be resized
         for part in ('edge', 'inside'):
             for roi in reversed(rois):
-                center, radius = self.renderer.roi_display_geometry(roi, label_size)
+                center, radius_x, radius_y = self.renderer.roi_display_geometry(roi, label_size)
+                scale = ellipse_scale(display_pos - center, radius_x, radius_y)
                 distance = QLineF(center, display_pos).length()
-                if part == 'edge' and abs(distance - radius) <= EDGE_TOLERANCE_PX:
+                # Distance from the edge, measured along the line from the center through display_pos
+                edge_distance = abs(distance - distance / scale) if scale > 0 else min(radius_x, radius_y)
+                if part == 'edge' and edge_distance <= EDGE_TOLERANCE_PX:
                     return roi, part
-                if part == 'inside' and distance < radius:
+                if part == 'inside' and scale < 1:
                     return roi, part
         return None, None
 
@@ -246,7 +258,14 @@ class ImageViewerPanel(QWidget):
                 self.mode = 'move' if part == 'inside' else 'resize'
                 self.drag_roi = roi
                 self.drag_start = pos
-                self.drag_original = (roi.center_x, roi.center_y, roi.radius_px)
+                self.drag_original = roi.geometry
+                self.resize_axis = None
+                if part == 'edge' and event.modifiers() & Qt.ShiftModifier:
+                    # Shift-drag a side to change only that axis (turns a circle into an ellipse)
+                    center, radius_x, radius_y = self.renderer.roi_display_geometry(roi, self.image_label.size())
+                    offset = pos - center
+                    self.resize_axis = 'x' if abs(offset.x()) / max(radius_x, 1e-6) >= \
+                        abs(offset.y()) / max(radius_y, 1e-6) else 'y'
             elif self.drawing_roi:
                 # Start drawing ROI with left button when in drawing mode
                 self.mode = 'draw'
@@ -281,18 +300,30 @@ class ImageViewerPanel(QWidget):
             self.last_pos = pos
         elif self.mode in ('move', 'resize'):
             pixmap_rect = self.renderer.get_pixmap_rect(self.image_label.size())
-            center_x, center_y, radius_px = self.drag_original
+            center_x, center_y, radius_x_px, radius_y_px = self.drag_original
             if self.mode == 'move':
                 delta = pos - self.drag_start
                 self.drag_roi.center_x = center_x + delta.x() / pixmap_rect.width()
                 self.drag_roi.center_y = center_y + delta.y() / pixmap_rect.height()
             else:
-                center, _ = self.renderer.roi_display_geometry(self.drag_roi, self.image_label.size())
-                scale = self.renderer.display_to_image_scale(self.image_label.size())
-                self.drag_roi.radius_px = max(1.0, QLineF(center, pos).length() * scale)
+                label_size = self.image_label.size()
+                center, _, _ = self.renderer.roi_display_geometry(self.drag_roi, label_size)
+                image_scale = self.renderer.display_to_image_scale(label_size)
+                offset = pos - center
+                if self.resize_axis == 'x':
+                    self.drag_roi.radius_x_px = max(1.0, abs(offset.x()) * image_scale)
+                elif self.resize_axis == 'y':
+                    self.drag_roi.radius_y_px = max(1.0, abs(offset.y()) * image_scale)
+                else:
+                    # Scale both semi-axes so the edge follows the cursor (a circle keeps its shape)
+                    factor = ellipse_scale(offset, radius_x_px / image_scale, radius_y_px / image_scale)
+                    factor = max(factor, 1.0 / min(radius_x_px, radius_y_px))
+                    self.drag_roi.radius_x_px = radius_x_px * factor
+                    self.drag_roi.radius_y_px = radius_y_px * factor
         elif self.mode == 'draw':
             # Update ROI preview while drawing
             self.roi_current_pos = pos
+            self.draw_ellipse = bool(event.modifiers() & Qt.ShiftModifier)
         else:
             # Hover: show move/resize cursor over ROIs (not in locked series)
             locked = self.roi_manager.is_locked(self.dicom_model.current_series_path)
@@ -312,6 +343,7 @@ class ImageViewerPanel(QWidget):
         if mode in ('move', 'resize'):
             self.finish_roi_edit()
         elif mode == 'draw' and event.button() == Qt.LeftButton:
+            self.draw_ellipse = bool(event.modifiers() & Qt.ShiftModifier)
             self.finish_roi_drawing()
         self.image_label.update()
 
@@ -319,13 +351,12 @@ class ImageViewerPanel(QWidget):
         """Recompute statistics for a moved/resized ROI (restore it if the edit is invalid)"""
         roi = self.drag_roi
         self.drag_roi = None
-        if (roi.center_x, roi.center_y, roi.radius_px) == self.drag_original:
+        if roi.geometry == self.drag_original:
             return
         
-        new_roi = self.roi_manager.create_roi(roi.series_path, roi.slice_idx, roi.segment,
-                                              roi.center_x, roi.center_y, roi.radius_px)
+        new_roi = self.roi_manager.create_roi(roi.series_path, roi.slice_idx, roi.segment, *roi.geometry)
         if new_roi is None or not (0 <= roi.center_x <= 1 and 0 <= roi.center_y <= 1):
-            roi.center_x, roi.center_y, roi.radius_px = self.drag_original
+            roi.geometry = self.drag_original
             return
         self.roi_manager.add_roi(new_roi)
 
@@ -340,19 +371,21 @@ class ImageViewerPanel(QWidget):
         
         if norm_x is not None and norm_y is not None:
             if fixed_radius_px:
-                radius_px = fixed_radius_px
+                radius_x_px = radius_y_px = fixed_radius_px
             else:
-                # Convert drag distance from display pixels to image pixels
-                distance = QLineF(self.roi_start_pos, self.roi_current_pos).length()
-                radius_px = distance * self.renderer.display_to_image_scale(label_size)
+                # Convert the drag from display pixels to image pixels
+                radius_x_disp, radius_y_disp = self.drag_radii()
+                scale = self.renderer.display_to_image_scale(label_size)
+                radius_x_px, radius_y_px = radius_x_disp * scale, radius_y_disp * scale
             
             # Add ROI if it's valid
-            if fixed_radius_px or radius_px > 0.01 * min(self.renderer.dicom_size):  # Minimum radius check
+            min_radius = 0.01 * min(self.renderer.dicom_size)
+            if fixed_radius_px or min(radius_x_px, radius_y_px) > min_radius:  # Minimum radius check
                 roi = self.roi_manager.create_roi(
                     self.dicom_model.current_series_path,
                     self.dicom_model.current_slice_index,
                     self.roi_manager.current_segment,
-                    norm_x, norm_y, radius_px
+                    norm_x, norm_y, radius_x_px, radius_y_px
                 )
                 if roi is not None:
                     self.roi_manager.add_roi(roi)
@@ -360,6 +393,15 @@ class ImageViewerPanel(QWidget):
         # Reset drawing state
         self.roi_start_pos = None
         self.roi_current_pos = None
+
+    def drag_radii(self):
+        """(radius_x, radius_y) in display pixels of the ROI being drawn by dragging: a circle through the
+        cursor, or with Shift held an ellipse whose bounding-box corner is at the cursor"""
+        offset = self.roi_current_pos - self.roi_start_pos
+        if self.draw_ellipse:
+            return abs(offset.x()), abs(offset.y())
+        radius = QLineF(self.roi_start_pos, self.roi_current_pos).length()
+        return radius, radius
 
     def update_cursor_info(self, display_pos):
         """Emit pixel coordinates, value and patient position (mm) under the cursor"""
@@ -430,15 +472,15 @@ class ImageViewerPanel(QWidget):
         drawing_roi = None
         fixed_radius_px = self.fixed_radius_px()
         if self.drawing_roi and fixed_radius_px and self.mode is None and self.hover_pos is not None:
-            scale = self.renderer.display_to_image_scale(self.image_label.size())
-            drawing_roi = {'center': self.hover_pos, 'radius': fixed_radius_px / scale}
+            radius = fixed_radius_px / self.renderer.display_to_image_scale(self.image_label.size())
+            drawing_roi = {'center': self.hover_pos, 'radius_x': radius, 'radius_y': radius}
         elif self.mode == 'draw' and self.roi_current_pos is not None:
             if fixed_radius_px:
-                scale = self.renderer.display_to_image_scale(self.image_label.size())
-                drawing_roi = {'center': self.roi_current_pos, 'radius': fixed_radius_px / scale}
+                radius = fixed_radius_px / self.renderer.display_to_image_scale(self.image_label.size())
+                drawing_roi = {'center': self.roi_current_pos, 'radius_x': radius, 'radius_y': radius}
             else:
-                drawing_roi = {'center': self.roi_start_pos,
-                               'radius': QLineF(self.roi_start_pos, self.roi_current_pos).length()}
+                radius_x, radius_y = self.drag_radii()
+                drawing_roi = {'center': self.roi_start_pos, 'radius_x': radius_x, 'radius_y': radius_y}
         
         # Render the image and ROIs
         self.renderer.render(
